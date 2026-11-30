@@ -471,6 +471,57 @@ describe("companyImportMatching", () => {
     assert.equal(result.proposed_company_id, "example-id");
   });
 
+
+  it("does not match different Google Sites pages to one another", () => {
+    const rimbaUrl = "https://sites.google.com/ipgm.edu.my/rimba/";
+    const airisUrl = "https://sites.google.com/view/airisaviolabsrl/";
+    const context = buildImportMatchContext(
+      [
+        company({
+          id: "rimba-id",
+          name: "RIMBA AI4SDG",
+          domain: null,
+          website: rimbaUrl,
+          aliases: [],
+        }),
+      ],
+      [{ company_id: "rimba-id", domain: "sites.google.com" }],
+    );
+
+    const byStoredRoot = matchImportRowIdentity(
+      {
+        normalized_domain: "sites.google.com",
+        normalized_website: airisUrl,
+        normalized_company_name: "Airis Avio Lab",
+      },
+      context,
+    );
+    assert.equal(byStoredRoot.status, "needs_review");
+    assert.equal(byStoredRoot.conflict_type, "domain_name_mismatch");
+    assert.equal(byStoredRoot.proposed_company_id, "rimba-id");
+
+    const corrected = matchImportRowIdentity(
+      {
+        normalized_domain: null,
+        normalized_website: airisUrl,
+        normalized_company_name: "Airis Avio Lab",
+      },
+      buildImportMatchContext([
+        company({
+          id: "rimba-id",
+          name: "RIMBA AI4SDG",
+          domain: null,
+          website: rimbaUrl,
+          aliases: [],
+        }),
+      ]),
+    );
+    assert.equal(corrected.status, "needs_review");
+    assert.equal(corrected.proposed_company_id, null);
+    assert.equal(corrected.conflict_type, null);
+    assert.equal(corrected.match_method, null);
+  });
+
   it("does not domain-match rows that only share polluted link3.to catalog domain", () => {
     const context = buildImportMatchContext([
       company({

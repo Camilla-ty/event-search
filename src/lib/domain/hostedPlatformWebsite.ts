@@ -176,6 +176,8 @@ const ALWAYS_NON_IDENTITY_HOSTS = new Set<string>([
   "beacons.ai",
   "bio.site",
   "link3.to",
+  // Google Sites is multi-tenant by path. The root host is not a company.
+  "sites.google.com",
 ]);
 
 /**

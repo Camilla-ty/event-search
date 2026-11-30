@@ -211,6 +211,33 @@ describe("assignDuplicateClusters website selection", () => {
     assert.equal(rows[0]?.normalized_domain, "mirror.xyz/eth/0xabc123");
   });
 
+  it("does not cluster different Google Sites on the shared host", () => {
+    const rows = assignDuplicateClusters([
+      validatedRow({
+        id: "row-airis",
+        excel_row_number: 140,
+        name: "Airis Avio Lab",
+        website: "https://sites.google.com/view/airisaviolabsrl/",
+      }),
+      validatedRow({
+        id: "row-rimba",
+        excel_row_number: 141,
+        name: "RIMBA AI4SDG",
+        website: "https://sites.google.com/ipgm.edu.my/rimba/",
+      }),
+    ]);
+
+    assert.equal(rows[0]?.normalized_domain, null);
+    assert.equal(rows[1]?.normalized_domain, null);
+    assert.equal(rows.find((row) => row.id === "row-airis")?.duplicate_role, null);
+    assert.equal(rows.find((row) => row.id === "row-rimba")?.duplicate_role, null);
+    assert.notEqual(duplicateClusterKey(rows[0]!), duplicateClusterKey(rows[1]!));
+    assert.equal(
+      duplicateClusterKey(rows[0]!),
+      "website:sites.google.com/view/airisaviolabsrl",
+    );
+  });
+
   it("does not cluster distinct no_identity URLs that share only a company name", () => {
     const rows = assignDuplicateClusters([
       validatedRow({

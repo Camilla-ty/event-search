@@ -34,6 +34,24 @@ describe("importWebsiteMatchKey", () => {
     assert.equal(importWebsiteMatchKey("https://www.link3.to/bar/"), "website:link3.to/bar");
   });
 
+
+  it("keeps distinct path keys for different Google Sites", () => {
+    const airis = importWebsiteMatchKey("https://sites.google.com/view/airisaviolabsrl/");
+    const rimba = importWebsiteMatchKey("https://sites.google.com/ipgm.edu.my/rimba/");
+    assert.equal(airis, "website:sites.google.com/view/airisaviolabsrl");
+    assert.equal(rimba, "website:sites.google.com/ipgm.edu.my/rimba");
+    assert.notEqual(airis, rimba);
+    assert.equal(importWebsiteMatchKey("https://sites.google.com/"), null);
+    assert.equal(
+      normalizeWebsiteClusterKey("https://sites.google.com/view/airisaviolabsrl/"),
+      "website:sites.google.com/view/airisaviolabsrl",
+    );
+    assert.notEqual(
+      normalizeWebsiteClusterKey("https://sites.google.com/view/airisaviolabsrl/"),
+      normalizeWebsiteClusterKey("https://sites.google.com/ipgm.edu.my/rimba/"),
+    );
+  });
+
   it("keeps distinct keys for different link3.to profiles", () => {
     const foo = importWebsiteMatchKey("https://link3.to/foo");
     const bar = importWebsiteMatchKey("https://link3.to/bar");

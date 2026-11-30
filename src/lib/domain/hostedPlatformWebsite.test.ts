@@ -396,6 +396,24 @@ describe("resolveCompanyWebsiteIdentity", () => {
     assert.equal(b, "");
   });
 
+
+  it("does not use sites.google.com as a shared company identity", () => {
+    const airis = "https://sites.google.com/view/airisaviolabsrl/";
+    const rimba = "https://sites.google.com/ipgm.edu.my/rimba/";
+    assert.deepEqual(resolveCompanyWebsiteIdentity(airis), { status: "no_identity" });
+    assert.deepEqual(resolveCompanyWebsiteIdentity(rimba), { status: "no_identity" });
+    assert.deepEqual(resolveCompanyWebsiteIdentity("https://sites.google.com/"), {
+      status: "no_identity",
+    });
+    assert.deepEqual(resolveCompanyWebsiteIdentity("https://www.sites.google.com/view/airisaviolabsrl"), {
+      status: "no_identity",
+    });
+    assert.equal(normalizeCompanyIdentityFromWebsite(airis), "");
+    assert.equal(normalizeCompanyIdentityFromWebsite(rimba), "");
+    assert.notEqual(normalizeCompanyIdentityFromWebsite(airis), "sites.google.com");
+    assert.notEqual(normalizeCompanyIdentityFromWebsite(rimba), "sites.google.com");
+  });
+
   it("treats link3.to profile URLs as no_identity without a shared domain key", () => {
     const foo = resolveCompanyWebsiteIdentity("https://link3.to/foo");
     const bar = resolveCompanyWebsiteIdentity("https://link3.to/bar");
