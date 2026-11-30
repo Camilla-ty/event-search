@@ -1,4 +1,17 @@
-export const SPONSOR_IMPORT_MAX_ROWS = 500;
+/** Largest spreadsheet accepted in one sponsor import. */
+export const SPONSOR_IMPORT_MAX_ROWS = 2000;
+
+/**
+ * Rows processed per validation, matching, or bulk-review request.
+ * Kept under the edge-proxy timeout. Company creation and draft links use smaller chunks.
+ */
+export const SPONSOR_IMPORT_PROCESS_CHUNK_SIZE = 150;
+
+/** Rows inserted per database request while saving a parsed file. */
+export const SPONSOR_IMPORT_INSERT_CHUNK_SIZE = 200;
+
+/** Review list page size. The review screen loads every page. */
+export const SPONSOR_IMPORT_REVIEW_PAGE_SIZE = 500;
 
 export const SPONSOR_IMPORT_BUCKET = "sponsor-imports";
 

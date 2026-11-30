@@ -21,6 +21,7 @@ import type { SponsorImportRowStatus } from "../types";
 
 export type MatchableRow = {
   id: string;
+  excel_row_number?: number;
   status: SponsorImportRowStatus;
   normalized_domain: string | null;
   normalized_website: string | null;
@@ -193,14 +194,14 @@ async function loadLiveSponsorsByCompanyId(
   supabase: SupabaseClient,
   eventEditionId: string,
 ): Promise<Map<string, { id: string; tier_rank: number | null }>> {
-  const { data: liveLinks, error: liveError } = await supabase
-    .from("event_sponsors")
-    .select("id, company_id, tier_rank")
-    .eq("event_editions_id", eventEditionId);
-
-  if (liveError) {
-    throw new Error(liveError.message);
-  }
+  const liveLinks = await fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+    supabase
+      .from("event_sponsors")
+      .select("id, company_id, tier_rank")
+      .eq("event_editions_id", eventEditionId)
+      .order("id", { ascending: true })
+      .range(from, to),
+  );
 
   const liveByCompanyId = new Map<string, { id: string; tier_rank: number | null }>();
   for (const link of liveLinks ?? []) {

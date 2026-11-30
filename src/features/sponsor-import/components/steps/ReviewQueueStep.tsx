@@ -8,8 +8,8 @@ import { importFilterChipClass } from "@/src/lib/design/classes";
 import {
   bulkAcceptDomains,
   bulkApplyRowDecisions,
+  fetchAllRows,
   fetchBatch,
-  fetchRows,
   importToDraft,
   materializeCompaniesChunk,
   materializeDraftLinksChunk,
@@ -22,7 +22,6 @@ import {
   shouldSkipImportToDraftMaterialization,
 } from "../../client/importDraftNavigation";
 import type { RowSummary, SponsorImportRow } from "../../client/types";
-import { SPONSOR_IMPORT_MAX_ROWS } from "../../types";
 import { hasImportRowMatchReason } from "../../importRowMatchReason";
 import { FINALIZE_IMPORT_TO_DRAFT_FAILED_MESSAGE } from "../../importToDraftClient";
 import {
@@ -33,7 +32,7 @@ import {
   materializeDraftLinksProgressLabel,
   runDraftLinkMaterialization,
 } from "../../materializeDraftLinksClient";
-import { IMPORT_PROGRESS } from "../../importProgress";
+import { IMPORT_PROGRESS, importChunkProgressLabel } from "../../importProgress";
 import { bootstrapReviewMatching } from "../../reviewMatchBootstrap";
 import {
   getBulkCreateNewButtonState,
@@ -144,6 +143,7 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
   const [acceptedDomainMatchCount, setAcceptedDomainMatchCount] = useState<number | null>(null);
   const [step1DetailsOpen, setStep1DetailsOpen] = useState(false);
   const [matchInProgress, setMatchInProgress] = useState(false);
+  const [matchFailed, setMatchFailed] = useState(false);
   const [matchAttempt, setMatchAttempt] = useState(0);
   const skipFilterReload = useRef(true);
   const bulkAcceptInFlight = useRef(false);
@@ -156,10 +156,8 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
 
   const loadRowsForFilter = useCallback(
     async (activeFilter: FilterKey) => {
-      const listed = await fetchRows(batch.id, {
+      const listed = await fetchAllRows(batch.id, {
         status: filterStatusParam(activeFilter),
-        page: 1,
-        pageSize: SPONSOR_IMPORT_MAX_ROWS,
       });
       if (!listed.ok) {
         setError(listed.error);
@@ -195,13 +193,20 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
       setLoading(true);
       setProgressMessage(IMPORT_PROGRESS.matching);
       setError(null);
+      setMatchFailed(false);
       skipFilterReload.current = true;
 
       try {
         // Always load persisted rows after the match attempt. A client timeout does not
         // mean the server stopped; idempotent /match + DB reload recovers safely.
         const bootstrap = await bootstrapReviewMatching({
-          runMatching: () => runMatching(batch.id),
+          runMatching: () =>
+            runMatching(batch.id, {
+              onProgress: ({ processedRows, totalRows }) =>
+                setProgressMessage(
+                  importChunkProgressLabel("Matching companies", processedRows, totalRows),
+                ),
+            }),
           loadRows: () => loadRowsForFilter("needs_review"),
           readProcessingPhase: async () => {
             const fetched = await fetchBatch(batch.id);
@@ -211,6 +216,7 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
         });
         if (cancelled) return;
         setMatchInProgress(bootstrap.matchInProgress);
+        setMatchFailed(Boolean(bootstrap.matchError) && !bootstrap.matchInProgress);
         if (bootstrap.matchError && !bootstrap.matchInProgress) {
           setError(bootstrap.matchError);
         }
@@ -338,10 +344,8 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
     setActionLoading(true);
     setProgressMessage(IMPORT_PROGRESS.loadingRows);
     setError(null);
-    const listed = await fetchRows(batch.id, {
+    const listed = await fetchAllRows(batch.id, {
       status: filterStatusParam(filter),
-      page: 1,
-      pageSize: SPONSOR_IMPORT_MAX_ROWS,
     });
     setActionLoading(false);
     setProgressMessage(null);
@@ -853,6 +857,16 @@ export function ReviewQueueStep({ initialSummary }: ReviewQueueStepProps) {
         </section>
 
         {error ? <InlineErrorBanner message={error} /> : null}
+        {matchFailed && !loading ? (
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={() => setMatchAttempt((attempt) => attempt + 1)}
+            disabled={actionLoading}
+          >
+            Retry matching
+          </Button>
+        ) : null}
       </div>
 
       <div className="sticky bottom-0 z-10 -mx-4 mt-6 border-t border-slate-200 bg-white/95 px-4 py-4 backdrop-blur-sm sm:-mx-6 sm:px-6 lg:-mx-8 lg:px-8">

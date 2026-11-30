@@ -24,7 +24,7 @@ describe("sponsor import match route / Review contracts", () => {
       "utf8",
     );
     assert.match(source, /bootstrapReviewMatching/);
-    assert.match(source, /runMatching:\s*\(\)\s*=>\s*runMatching\(batch\.id\)/);
+    assert.match(source, /runMatching\(\s*batch\.id/);
     assert.match(source, /loadRows:\s*\(\)\s*=>\s*loadRowsForFilter\("needs_review"\)/);
   });
 

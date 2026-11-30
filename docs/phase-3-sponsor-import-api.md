@@ -5,7 +5,7 @@
 
 Admin-only API for full sponsor import batch lifecycle. No UI (Phase 4).
 
-**Locked decisions:** D1–D6 from architecture review (bulk accept before draft, max tier wins, atomic publish RPC, skip resolved/excluded on re-match, 500 row cap, private `sponsor-imports` bucket).
+**Locked decisions:** D1–D6 from architecture review (bulk accept before draft, max tier wins, atomic publish RPC, skip resolved/excluded on re-match, private `sponsor-imports` bucket). The original 500-row cap is now 2,000 rows per file, processed in chunks of 150. Publish remains one transaction.
 
 ---
 

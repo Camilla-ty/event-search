@@ -1,5 +1,6 @@
 import { DUPLICATE_NAME_IMPORT_STOPPED_MESSAGE } from "@/src/lib/companies/duplicateCompanyName";
 import { createAdminClient } from "@/src/lib/supabase/admin";
+import { fetchAllPaginatedSupabaseRows } from "@/src/lib/supabase/fetchAllPaginatedRows";
 
 import type {
   ColumnMapping,
@@ -56,9 +57,16 @@ import {
   parseWithColumnMapping,
   readSpreadsheetHeaders,
 } from "./parseSpreadsheet";
-import { SPONSOR_IMPORT_BUCKET, SPONSOR_IMPORT_MAX_ROWS } from "../types";
+import {
+  SPONSOR_IMPORT_BUCKET,
+  SPONSOR_IMPORT_INSERT_CHUNK_SIZE,
+  SPONSOR_IMPORT_MAX_ROWS,
+  SPONSOR_IMPORT_PROCESS_CHUNK_SIZE,
+  SPONSOR_IMPORT_REVIEW_PAGE_SIZE,
+} from "../types";
 import { deleteSourceFile, uploadSourceFile } from "./storage";
 import { enrichImportRowsWithProposedCompanies } from "./enrichImportRows";
+import { selectImportProcessingChunk } from "../importProcessingChunk";
 import { assignDuplicateClusters, validateRow } from "./validateRows";
 import {
   summarizeImportToDraftFinalizeResult,
@@ -167,16 +175,72 @@ async function getBatchRow(batchId: string): Promise<BatchRow & Record<string, u
   return data as BatchRow & Record<string, unknown>;
 }
 
+type ImportProcessingCursor = {
+  validation_through?: number;
+  matching_through?: number;
+  matching_matched?: number;
+};
+
+function readImportProcessingCursor(columnMapping: unknown): ImportProcessingCursor {
+  if (!columnMapping || typeof columnMapping !== "object") return {};
+  const cursor = (columnMapping as { import_processing?: unknown }).import_processing;
+  if (!cursor || typeof cursor !== "object") return {};
+  const record = cursor as ImportProcessingCursor;
+  return {
+    validation_through:
+      typeof record.validation_through === "number" ? record.validation_through : undefined,
+    matching_through:
+      typeof record.matching_through === "number" ? record.matching_through : undefined,
+    matching_matched:
+      typeof record.matching_matched === "number" ? record.matching_matched : undefined,
+  };
+}
+
+/** Remembers how far a chunked validation or match got, without a schema change. */
+async function writeImportProcessingCursor(
+  batchId: string,
+  patch: ImportProcessingCursor,
+): Promise<void> {
+  const batch = await getBatchRow(batchId);
+  const mapping =
+    batch.column_mapping && typeof batch.column_mapping === "object"
+      ? { ...(batch.column_mapping as Record<string, unknown>) }
+      : {};
+  const current = readImportProcessingCursor(mapping);
+  mapping.import_processing = { ...current, ...patch };
+  const supabase = createAdminClient();
+  const { error } = await supabase
+    .from("sponsor_import_batches")
+    .update({ column_mapping: mapping })
+    .eq("id", batchId);
+  if (error) throw new Error(error.message);
+}
+
+async function insertSponsorImportRows(
+  supabase: ReturnType<typeof createAdminClient>,
+  rows: readonly Record<string, unknown>[],
+): Promise<{ message: string } | null> {
+  for (let index = 0; index < rows.length; index += SPONSOR_IMPORT_INSERT_CHUNK_SIZE) {
+    const { error } = await supabase
+      .from("sponsor_import_rows")
+      .insert(rows.slice(index, index + SPONSOR_IMPORT_INSERT_CHUNK_SIZE));
+    if (error) return error;
+  }
+  return null;
+}
+
 async function loadImportRows(batchId: string): Promise<ImportRowRecord[]> {
   const supabase = createAdminClient();
-  const { data, error } = await supabase
-    .from("sponsor_import_rows")
-    .select(
-      "id, status, has_blocking_validation, duplicate_cluster_key, duplicate_role, duplicate_resolution",
-    )
-    .eq("batch_id", batchId);
-  if (error) throw new Error(error.message);
-  return (data ?? []) as ImportRowRecord[];
+  return fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+    supabase
+      .from("sponsor_import_rows")
+      .select(
+        "id, status, has_blocking_validation, duplicate_cluster_key, duplicate_role, duplicate_resolution",
+      )
+      .eq("batch_id", batchId)
+      .order("excel_row_number", { ascending: true })
+      .range(from, to),
+  ) as Promise<ImportRowRecord[]>;
 }
 
 async function assertEditionExists(editionId: string): Promise<void> {
@@ -326,7 +390,7 @@ export async function createBatchFromUpload(input: {
     has_blocking_validation: false,
   }));
 
-  const { error: rowsError } = await supabase.from("sponsor_import_rows").insert(rowInserts);
+  const rowsError = await insertSponsorImportRows(supabase, rowInserts);
   if (rowsError) {
     await supabase.from("sponsor_import_batches").delete().eq("id", batchId);
     throw new Error(rowsError.message);
@@ -563,7 +627,8 @@ export async function saveColumnMapping(
       if (error) throw new Error(error.message);
     },
     insertRows: async (rows) => {
-      const { error: insertError } = await supabase.from("sponsor_import_rows").insert(
+      const error = await insertSponsorImportRows(
+        supabase,
         rows.map((r) => ({
           batch_id: batchId,
           excel_row_number: r.excelRowNumber,
@@ -576,7 +641,7 @@ export async function saveColumnMapping(
           has_blocking_validation: false,
         })),
       );
-      if (insertError) throw new Error(insertError.message);
+      if (error) throw new Error(error.message);
     },
     saveMappingAndReleaseClaim: async (token, { sheetName, rowCount }) => {
       const { data: released, error: releaseError } = await supabase
@@ -666,9 +731,23 @@ export type RunBatchValidationDeps = {
   logValidationRun: (validatedCount: number) => Promise<void>;
 };
 
+export type ValidationRunResult = {
+  validated_count: number;
+  done?: boolean;
+  next_cursor?: number;
+  total_rows?: number;
+  processed_rows?: number;
+};
+
+export type RunBatchValidationOptions = {
+  chunkSize?: number;
+  afterExcelRowNumber?: number;
+};
+
 export async function runBatchValidationWithDeps(
   deps: RunBatchValidationDeps,
-): Promise<{ validated_count: number }> {
+  options: RunBatchValidationOptions = {},
+): Promise<ValidationRunResult> {
   const token = await deps.claimValidatingPhase();
   if (token === null) {
     const { status, processing_phase: phase } = await deps.readClaimState();
@@ -717,8 +796,17 @@ export async function runBatchValidationWithDeps(
         return { ...v, id: r.id, excel_row_number: r.excel_row_number, status: r.status };
       }),
     );
+    const slice = options.chunkSize
+      ? selectImportProcessingChunk(
+          validated,
+          (row) => row.excel_row_number,
+          options.afterExcelRowNumber ?? 0,
+          options.chunkSize,
+        )
+      : null;
+    const rowsToWrite = slice ? slice.chunk : validated;
 
-    for (const row of validated) {
+    for (const row of rowsToWrite) {
       const prior = rawRows.find((x) => x.id === row.id);
       const priorStatus = prior ? prior.status : "needs_review";
       const nextStatus =
@@ -751,6 +839,17 @@ export async function runBatchValidationWithDeps(
       }
     }
 
+    if (slice && !slice.done) {
+      await deps.releaseValidatingClaim(token);
+      return {
+        validated_count: rowsToWrite.length,
+        done: false,
+        next_cursor: slice.nextCursor,
+        total_rows: slice.totalRows,
+        processed_rows: slice.processedRows,
+      };
+    }
+
     if (!(await deps.finishValidation(token))) {
       // A newer validation or a mapping save (stale takeover) owns the batch; this run's
       // results may describe replaced rows, so it must not set the status or log a run.
@@ -759,7 +858,14 @@ export async function runBatchValidationWithDeps(
     }
     finished = true;
     await deps.logValidationRun(validated.length);
-    return { validated_count: validated.length };
+    if (!slice) return { validated_count: validated.length };
+    return {
+      validated_count: rowsToWrite.length,
+      done: true,
+      next_cursor: slice.nextCursor,
+      total_rows: slice.totalRows,
+      processed_rows: slice.processedRows,
+    };
   } catch (error) {
     if (!finished && !claimLost) {
       try {
@@ -772,14 +878,24 @@ export async function runBatchValidationWithDeps(
   }
 }
 
-export async function runBatchValidation(batchId: string, actorId: string) {
+export async function runBatchValidation(
+  batchId: string,
+  actorId: string,
+  options: RunBatchValidationOptions = {},
+) {
   const batch = await getBatchRow(batchId);
   assertBatchStatus(batch, ["uploaded", "review"]);
   assertNotMatching(batch);
 
+  const chunkOptions: RunBatchValidationOptions = { ...options };
+  if (options.chunkSize && typeof options.afterExcelRowNumber !== "number") {
+    chunkOptions.afterExcelRowNumber =
+      readImportProcessingCursor(batch.column_mapping).validation_through ?? 0;
+  }
+
   const supabase = createAdminClient();
 
-  return runBatchValidationWithDeps({
+  const result = await runBatchValidationWithDeps({
     claimValidatingPhase: async () => {
       const token = new Date().toISOString();
       // Only an idle batch or an earlier validation may be claimed, so matching, a mapping
@@ -809,15 +925,17 @@ export async function runBatchValidation(batchId: string, actorId: string) {
       return count ?? 0;
     },
     loadRows: async () => {
-      const { data: rawRows, error } = await supabase
-        .from("sponsor_import_rows")
-        .select(
-          "id, excel_row_number, raw_company_name, raw_website, raw_tier_rank, raw_tier_label, status",
-        )
-        .eq("batch_id", batchId)
-        .order("excel_row_number", { ascending: true });
-      if (error) throw new Error(error.message);
-      return (rawRows ?? []).map((r) => ({
+      const rawRows = await fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+        supabase
+          .from("sponsor_import_rows")
+          .select(
+            "id, excel_row_number, raw_company_name, raw_website, raw_tier_rank, raw_tier_label, status",
+          )
+          .eq("batch_id", batchId)
+          .order("excel_row_number", { ascending: true })
+          .range(from, to),
+      );
+      return rawRows.map((r) => ({
         id: String(r.id),
         excel_row_number: Number(r.excel_row_number),
         raw_company_name: r.raw_company_name as string | null,
@@ -867,15 +985,36 @@ export async function runBatchValidation(batchId: string, actorId: string) {
         actionType: "validation_run",
         affectedCount: validatedCount,
       }),
-  });
+  }, chunkOptions);
+
+  if (options.chunkSize && result.done === false && typeof result.next_cursor === "number") {
+    await writeImportProcessingCursor(batchId, { validation_through: result.next_cursor });
+  }
+  if (options.chunkSize && result.done !== false) {
+    await writeImportProcessingCursor(batchId, { validation_through: 0, matching_through: 0 });
+  }
+  return result;
 }
 
 export type RunBatchMatchingOptions = {
   /** When true, rematch even if a completed matching_run already exists. API-only; no Review UI control. */
   force?: boolean;
+  /** When set, match only one slice and leave the rest for the next request. */
+  chunkSize?: number;
+  /** Excel row number already saved by earlier chunks. Omit to resume from the stored cursor. */
+  afterExcelRowNumber?: number;
+  /** Rows already matched by earlier chunks of this run. Used only for the completion log. */
+  priorMatchedCount?: number;
 };
 
-export type MatchingRunResult = { matched_count: number; skipped: boolean };
+export type MatchingRunResult = {
+  matched_count: number;
+  skipped: boolean;
+  done?: boolean;
+  next_cursor?: number;
+  total_rows?: number;
+  processed_rows?: number;
+};
 
 export type MatchingClaimState = { processing_phase: string | null; updated_at: string | null };
 
@@ -952,7 +1091,7 @@ export async function runBatchMatchingWithDeps(
         if (takenOverToken !== null) {
           // The abandoned run may have rewritten some rows, so rematch even if a
           // matching_run looks current.
-          return runClaimedBatchMatching(takenOverToken, true, deps);
+          return runClaimedBatchMatching(takenOverToken, true, deps, options);
         }
         continue;
       }
@@ -983,7 +1122,7 @@ export async function runBatchMatchingWithDeps(
 
     const token = await deps.claimMatchingPhase();
     if (token !== null) {
-      return runClaimedBatchMatching(token, false, deps);
+      return runClaimedBatchMatching(token, false, deps, options);
     }
   }
 
@@ -994,6 +1133,7 @@ async function runClaimedBatchMatching(
   claimToken: string,
   recoveredStaleClaim: boolean,
   deps: RunBatchMatchingDeps,
+  options: RunBatchMatchingOptions = {},
 ): Promise<MatchingRunResult> {
   let token = claimToken;
   let claimLost = false;
@@ -1012,12 +1152,22 @@ async function runClaimedBatchMatching(
   };
 
   let matched = 0;
+  let slice: ReturnType<typeof selectImportProcessingChunk<MatchableRow>> | null = null;
   try {
     const rows = await deps.loadMatchableRows();
     const match = await deps.createMatcher(rows);
+    slice = options.chunkSize
+      ? selectImportProcessingChunk(
+          rows,
+          (row) => row.excel_row_number ?? 0,
+          options.afterExcelRowNumber ?? 0,
+          options.chunkSize,
+        )
+      : null;
+    const work = slice ? slice.chunk : rows;
     await renewClaimOrAbort();
 
-    for (const row of rows) {
+    for (const row of work) {
       if (row.status === "resolved" || row.status === "excluded") continue;
 
       if (isMatchingHeartbeatDue(rowsSinceHeartbeat, deps.now() - lastHeartbeatAt)) {
@@ -1032,10 +1182,27 @@ async function runClaimedBatchMatching(
       rowsSinceHeartbeat += 1;
     }
 
+    if (slice && !slice.done) {
+      await renewClaimOrAbort();
+      await deps.releaseMatchingClaim(token);
+      return {
+        matched_count: matched,
+        skipped: false,
+        done: false,
+        next_cursor: slice.nextCursor,
+        total_rows: slice.totalRows,
+        processed_rows: slice.processedRows,
+      };
+    }
+
     // Fence, then log the exact token left on the batch: if the release below fails, a later
     // request recognises this run as finished and releases the claim with that token.
     await renewClaimOrAbort();
-    await deps.appendMatchingRunLog({ affectedCount: matched, claimToken: token, recoveredStaleClaim });
+    await deps.appendMatchingRunLog({
+      affectedCount: (options.priorMatchedCount ?? 0) + matched,
+      claimToken: token,
+      recoveredStaleClaim,
+    });
   } catch (error) {
     // A lost claim belongs to the run that took over; never release it.
     if (!claimLost) {
@@ -1049,7 +1216,15 @@ async function runClaimedBatchMatching(
   }
 
   await deps.releaseMatchingClaim(token);
-  return { matched_count: matched, skipped: false };
+  if (!slice) return { matched_count: matched, skipped: false };
+  return {
+    matched_count: matched,
+    skipped: false,
+    done: true,
+    next_cursor: slice.nextCursor,
+    total_rows: slice.totalRows,
+    processed_rows: slice.processedRows,
+  };
 }
 
 export async function runBatchMatching(
@@ -1060,9 +1235,25 @@ export async function runBatchMatching(
   const batch = await getBatchRow(batchId);
   assertBatchStatus(batch, ["review"]);
 
+  const storedCursor = readImportProcessingCursor(batch.column_mapping);
+  const chunkOptions: RunBatchMatchingOptions = { ...options };
+  if (options.chunkSize) {
+    if (typeof options.afterExcelRowNumber !== "number") {
+      chunkOptions.afterExcelRowNumber = options.force
+        ? 0
+        : (storedCursor.matching_through ?? 0);
+    }
+    if (typeof options.priorMatchedCount !== "number") {
+      chunkOptions.priorMatchedCount =
+        options.force && typeof options.afterExcelRowNumber !== "number"
+          ? 0
+          : (storedCursor.matching_matched ?? 0);
+    }
+  }
+
   const supabase = createAdminClient();
 
-  return runBatchMatchingWithDeps(options, {
+  const result = await runBatchMatchingWithDeps(chunkOptions, {
     readMatchingClaim: async () => {
       const current = await getBatchRow(batchId);
       return {
@@ -1148,15 +1339,19 @@ export async function runBatchMatching(
       return Boolean(data);
     },
     loadMatchableRows: async () => {
-      const { data, error } = await supabase
-        .from("sponsor_import_rows")
-        .select(
-          "id, status, normalized_domain, normalized_website, normalized_company_name, mapped_tier_rank, has_blocking_validation",
-        )
-        .eq("batch_id", batchId);
-      if (error) throw new Error(error.message);
-      return (data ?? []).map((row) => ({
+      const data = await fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+        supabase
+          .from("sponsor_import_rows")
+          .select(
+            "id, excel_row_number, status, normalized_domain, normalized_website, normalized_company_name, mapped_tier_rank, has_blocking_validation",
+          )
+          .eq("batch_id", batchId)
+          .order("excel_row_number", { ascending: true })
+          .range(from, to),
+      );
+      return data.map((row) => ({
         id: String(row.id),
+        excel_row_number: Number(row.excel_row_number),
         status: String(row.status) as ImportRowRecord["status"],
         normalized_domain: row.normalized_domain as string | null,
         normalized_website: row.normalized_website as string | null,
@@ -1203,6 +1398,21 @@ export async function runBatchMatching(
       }),
     now: () => Date.now(),
   });
+
+  if (
+    options.chunkSize &&
+    result.done === false &&
+    typeof result.next_cursor === "number"
+  ) {
+    await writeImportProcessingCursor(batchId, {
+      matching_through: result.next_cursor,
+      matching_matched: (chunkOptions.priorMatchedCount ?? 0) + result.matched_count,
+    });
+  }
+  if (options.chunkSize && result.done === true) {
+    await writeImportProcessingCursor(batchId, { matching_through: 0, matching_matched: 0 });
+  }
+  return result;
 }
 
 export async function bulkAcceptDomainMatches(batchId: string, actorId: string) {
@@ -1218,7 +1428,9 @@ export async function bulkAcceptDomainMatches(batchId: string, actorId: string) 
         .eq("batch_id", targetBatchId)
         .eq("status", "auto_ready")
         .eq("match_confidence", "high")
-        .in("match_method", [...AUTO_READY_MATCH_METHODS]);
+        .in("match_method", [...AUTO_READY_MATCH_METHODS])
+        .order("excel_row_number", { ascending: true })
+        .limit(SPONSOR_IMPORT_PROCESS_CHUNK_SIZE);
 
       if (error) throw new Error(error.message);
       return (data ?? []) as BulkAcceptDomainMatchRow[];
@@ -1267,9 +1479,12 @@ export async function bulkAcceptDomainMatchesWithDeps(
   batchId: string,
   actorId: string,
   deps: BulkAcceptDomainMatchesDeps,
-): Promise<{ accepted_count: number }> {
+): Promise<{ accepted_count: number; fetched_count: number }> {
   const now = new Date().toISOString();
-  const autoRows = await deps.fetchAutoReadyRows(batchId);
+  const autoRows = (await deps.fetchAutoReadyRows(batchId)).slice(
+    0,
+    SPONSOR_IMPORT_PROCESS_CHUNK_SIZE,
+  );
 
   let accepted = 0;
   for (const row of autoRows) {
@@ -1290,7 +1505,7 @@ export async function bulkAcceptDomainMatchesWithDeps(
 
   await deps.logAction({ batchId, actorId, affectedCount: accepted });
 
-  return { accepted_count: accepted };
+  return { accepted_count: accepted, fetched_count: autoRows.length };
 }
 
 type BulkRowDecisionRow = {
@@ -1338,21 +1553,26 @@ export async function bulkApplyRowDecisions(
   }
 
   const supabase = createAdminClient();
-  const { data: rows, error } = await supabase
-    .from("sponsor_import_rows")
-    .select(
-      "id, status, has_blocking_validation, normalized_company_name, raw_company_name, normalized_website, raw_website, normalized_domain, duplicate_role",
-    )
-    .eq("batch_id", batchId)
-    .in("id", uniqueIds);
+  const rows: BulkRowDecisionRow[] = [];
+  for (let index = 0; index < uniqueIds.length; index += SPONSOR_IMPORT_PROCESS_CHUNK_SIZE) {
+    const idSlice = uniqueIds.slice(index, index + SPONSOR_IMPORT_PROCESS_CHUNK_SIZE);
+    const { data, error } = await supabase
+      .from("sponsor_import_rows")
+      .select(
+        "id, status, has_blocking_validation, normalized_company_name, raw_company_name, normalized_website, raw_website, normalized_domain, duplicate_role",
+      )
+      .eq("batch_id", batchId)
+      .in("id", idSlice);
 
-  if (error) throw new Error(error.message);
+    if (error) throw new Error(error.message);
+    rows.push(...((data ?? []) as BulkRowDecisionRow[]));
+  }
 
   const now = new Date().toISOString();
   let applied_count = 0;
   let skipped_count = 0;
 
-  for (const row of (rows ?? []) as BulkRowDecisionRow[]) {
+  for (const row of rows) {
     const rowId = String(row.id);
 
     if (input.decision_type === "create_new") {
@@ -1409,7 +1629,7 @@ export async function bulkApplyRowDecisions(
     applied_count += 1;
   }
 
-  skipped_count += uniqueIds.length - (rows ?? []).length;
+  skipped_count += uniqueIds.length - rows.length;
 
   return { applied_count, skipped_count };
 }
@@ -1428,7 +1648,10 @@ export async function listBatchRows(
   await getBatchRow(batchId);
   const supabase = createAdminClient();
   const page = filters.page ?? 1;
-  const pageSize = filters.pageSize ?? 50;
+  const pageSize = Math.min(
+    Math.max(filters.pageSize ?? 50, 1),
+    SPONSOR_IMPORT_REVIEW_PAGE_SIZE,
+  );
   const from = (page - 1) * pageSize;
   const to = from + pageSize - 1;
 
@@ -2623,30 +2846,34 @@ export async function listDraftLinks(batchId: string) {
   const batch = await getBatchRow(batchId);
   const supabase = createAdminClient();
 
-  const { data: links, error } = await supabase
-    .from("sponsor_import_draft_links")
-    .select(
-      "id, batch_id, event_edition_id, company_id, tier_rank, tier_label, source_import_row_id, excluded_from_publish, created_at, updated_at, companies(id, name, slug, domain)",
-    )
-    .eq("batch_id", batchId)
-    .order("tier_rank", { ascending: true });
+  const links = await fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+    supabase
+      .from("sponsor_import_draft_links")
+      .select(
+        "id, batch_id, event_edition_id, company_id, tier_rank, tier_label, source_import_row_id, excluded_from_publish, created_at, updated_at, companies(id, name, slug, domain)",
+      )
+      .eq("batch_id", batchId)
+      .order("tier_rank", { ascending: true })
+      .order("id", { ascending: true })
+      .range(from, to),
+  );
 
-  if (error) throw new Error(error.message);
-
-  const { data: live, error: liveError } = await supabase
-    .from("event_sponsors")
-    .select("company_id, tier_rank")
-    .eq("event_editions_id", batch.event_edition_id);
-
-  if (liveError) throw new Error(liveError.message);
+  const live = await fetchAllPaginatedSupabaseRows(async ({ from, to }) =>
+    supabase
+      .from("event_sponsors")
+      .select("company_id, tier_rank")
+      .eq("event_editions_id", batch.event_edition_id)
+      .order("id", { ascending: true })
+      .range(from, to),
+  );
 
   const liveMap = new Map<string, number | null>();
-  for (const row of live ?? []) {
+  for (const row of live) {
     liveMap.set(String(row.company_id), row.tier_rank as number | null);
   }
 
   const diff: DraftDiffSummary = { new: 0, tier_updated: 0, unchanged: 0, excluded: 0 };
-  for (const link of links ?? []) {
+  for (const link of links) {
     if (link.excluded_from_publish) {
       diff.excluded += 1;
       continue;

@@ -116,7 +116,7 @@ export function FileUploadBox({ file, onFileChange, disabled = false }: FileUplo
               Drag and drop your file here
             </p>
             <p className="text-xs text-slate-500">or use the button below</p>
-            <p className="text-xs text-slate-500">.xlsx, .xls, or .csv · max 500 rows</p>
+            <p className="text-xs text-slate-500">.xlsx, .xls, or .csv · max 2,000 rows</p>
           </div>
         )}
       </div>

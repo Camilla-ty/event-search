@@ -629,3 +629,59 @@ describe("runBatchMatchingWithDeps — failures release the claim without loggin
     await assert.rejects(runBatchMatchingWithDeps({}, deps), /row update failed/);
   });
 });
+
+describe("runBatchMatchingWithDeps — chunked processing", () => {
+  function numberedRows(count: number): MatchableRow[] {
+    return Array.from({ length: count }, (_, index) => {
+      const excelRowNumber = index + 1;
+      return {
+        ...row(`r${excelRowNumber}`, "needs_review"),
+        excel_row_number: excelRowNumber,
+      };
+    });
+  }
+
+  it("saves one slice, leaves the claim free, and retries the failed slice without rewriting earlier rows", async () => {
+    const { state, hooks, deps } = createFakeBatch(numberedRows(300));
+
+    const first = await runBatchMatchingWithDeps(
+      { chunkSize: 150, afterExcelRowNumber: 0 },
+      deps,
+    );
+
+    assert.equal(first.done, false);
+    assert.equal(first.next_cursor, 150);
+    assert.equal(first.processed_rows, 150);
+    assert.equal(first.total_rows, 300);
+    assert.equal(first.matched_count, 150);
+    assert.equal(state.logs.length, 0);
+    assert.equal(state.phase, null);
+    assert.deepEqual(state.rowWrites, numberedRows(150).map((item) => item.id));
+
+    hooks.failUpdateFor = "r151";
+    await assert.rejects(
+      runBatchMatchingWithDeps({ chunkSize: 150, afterExcelRowNumber: 150 }, deps),
+      /row update failed/,
+    );
+    assert.equal(state.logs.length, 0);
+    assert.equal(state.phase, null);
+    assert.deepEqual(state.rowWrites, numberedRows(150).map((item) => item.id));
+
+    hooks.failUpdateFor = undefined;
+    const retried = await runBatchMatchingWithDeps(
+      { chunkSize: 150, afterExcelRowNumber: 150, priorMatchedCount: 150 },
+      deps,
+    );
+    assert.equal(retried.done, true);
+    assert.equal(retried.next_cursor, 300);
+    assert.equal(retried.matched_count, 150);
+    assert.equal(state.logs.length, 1);
+    assert.equal(state.logs[0]?.count, 300);
+    assert.equal(state.phase, null);
+
+    const earlyWrites = state.rowWrites.filter((id) => Number(id.slice(1)) <= 150);
+    assert.equal(earlyWrites.length, 150);
+    assert.equal(new Set(earlyWrites).size, 150);
+    assert.equal(state.rowWrites.length, 300);
+  });
+});

@@ -6,7 +6,7 @@ import { Button, InlineErrorBanner } from "@/src/components/common";
 
 import { fetchRows, runValidation } from "../../client/api";
 import type { RowSummary, SponsorImportRow } from "../../client/types";
-import { IMPORT_PROGRESS } from "../../importProgress";
+import { IMPORT_PROGRESS, importChunkProgressLabel } from "../../importProgress";
 import { useSponsorImportWizard } from "../SponsorImportWizardContext";
 import { useImportProgressLabel } from "../ImportFlowProgress";
 import { ImportProgressMessage } from "../ImportProgressMessage";
@@ -18,19 +18,27 @@ type ValidationStepProps = {
 export function ValidationStep({ initialSummary }: ValidationStepProps) {
   const { batch, goToStep, updateBatch } = useSponsorImportWizard();
   const [validationBatch] = useState(batch);
+  const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [progressDetail, setProgressDetail] = useState<string | null>(null);
   const [summary, setSummary] = useState<RowSummary>(initialSummary);
   const [rows, setRows] = useState<SponsorImportRow[]>([]);
 
-  useImportProgressLabel(loading, IMPORT_PROGRESS.validating);
+  const progressMessage = progressDetail ?? IMPORT_PROGRESS.validating;
+  useImportProgressLabel(loading, progressMessage);
 
   useEffect(() => {
     let cancelled = false;
     async function run() {
       setLoading(true);
       setError(null);
-      const val = await runValidation(validationBatch.id);
+      const val = await runValidation(validationBatch.id, {
+        onProgress: ({ processedRows, totalRows }) =>
+          setProgressDetail(
+            importChunkProgressLabel("Checking rows", processedRows, totalRows),
+          ),
+      });
       if (cancelled) return;
       if (!val.ok) {
         setError(val.error);
@@ -57,7 +65,7 @@ export function ValidationStep({ initialSummary }: ValidationStepProps) {
     return () => {
       cancelled = true;
     };
-  }, [validationBatch, updateBatch]);
+  }, [attempt, validationBatch, updateBatch]);
 
   const canContinue = summary.blocking_validation_count === 0;
 
@@ -72,7 +80,7 @@ export function ValidationStep({ initialSummary }: ValidationStepProps) {
       </div>
 
       {loading ? (
-        <ImportProgressMessage message={IMPORT_PROGRESS.validating} />
+        <ImportProgressMessage message={progressMessage} />
       ) : (
         <>
           <div className="flex flex-wrap gap-3 text-sm">
@@ -126,6 +134,11 @@ export function ValidationStep({ initialSummary }: ValidationStepProps) {
       )}
 
       {error ? <InlineErrorBanner message={error} /> : null}
+      {error && !loading ? (
+        <Button variant="secondary" onClick={() => setAttempt((current) => current + 1)}>
+          Retry validation
+        </Button>
+      ) : null}
 
       <div className="flex gap-2">
         <Button

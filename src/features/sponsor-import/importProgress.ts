@@ -19,6 +19,16 @@ export const IMPORT_PROGRESS = {
   openingMapping: "Opening column mapping…",
 } as const;
 
+export function importChunkProgressLabel(
+  action: string,
+  processedRows: number,
+  totalRows: number,
+): string {
+  const processed = processedRows.toLocaleString("en-US");
+  const total = totalRows.toLocaleString("en-US");
+  return `${action}… ${processed} of ${total}`;
+}
+
 export function processingPhaseLabel(
   phase: SponsorImportProcessingPhase | null | undefined,
 ): string | null {

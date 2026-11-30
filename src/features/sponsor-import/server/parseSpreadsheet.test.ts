@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { guessColumnMapping } from "./parseSpreadsheet";
+import { guessColumnMapping, parseWithColumnMapping } from "./parseSpreadsheet";
 
 describe("guessColumnMapping", () => {
   it("maps snake_case tier_rank and tier_label with Name and Website", () => {
@@ -31,5 +31,34 @@ describe("guessColumnMapping", () => {
 
   it("returns null when a required column is missing", () => {
     assert.equal(guessColumnMapping(["tier_rank", "Name", "Website"]), null);
+  });
+});
+
+describe("parseWithColumnMapping row cap", () => {
+  const mapping = {
+    company_name: "Name",
+    website: "Website",
+    tier_rank: "Tier",
+    tier_label: "Label",
+  };
+
+  function csvBuffer(rowCount: number): ArrayBuffer {
+    const lines = ["Name,Website,Tier,Label"];
+    for (let index = 1; index <= rowCount; index += 1) {
+      lines.push(`Company ${index},https://company-${index}.example,1,Gold`);
+    }
+    return new TextEncoder().encode(lines.join("\n")).buffer;
+  }
+
+  it("accepts 887 and 2,000 data rows", () => {
+    assert.equal(parseWithColumnMapping(csvBuffer(887), mapping).rows.length, 887);
+    assert.equal(parseWithColumnMapping(csvBuffer(2000), mapping).rows.length, 2000);
+  });
+
+  it("rejects 2,001 data rows", () => {
+    assert.throws(
+      () => parseWithColumnMapping(csvBuffer(2001), mapping),
+      /File has 2001 data rows; maximum is 2000/,
+    );
   });
 });

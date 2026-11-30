@@ -12,6 +12,10 @@ import {
 } from "../materializeCompaniesClient";
 import { MATERIALIZE_DRAFT_LINKS_FAILED_MESSAGE } from "../materializeDraftLinksClient";
 import { postSponsorImportJson } from "../sponsorImportRequestClient";
+import {
+  SPONSOR_IMPORT_PROCESS_CHUNK_SIZE,
+  SPONSOR_IMPORT_REVIEW_PAGE_SIZE,
+} from "../types";
 import type {
   ColumnMapping,
   MaterializeCompaniesChunkResult,
@@ -79,48 +83,145 @@ export async function saveColumnMapping(
   return parseJson<ApiOk<{ batch: SponsorImportBatch }>>(res);
 }
 
-export async function runValidation(batchId: string) {
-  const res = await fetch(`/api/admin/sponsor-imports/batches/${batchId}/validate`, {
-    method: "POST",
-  });
-  return parseJson<ApiOk<{ validated_count: number }>>(res);
+const MAX_IMPORT_CHUNK_REQUESTS = 40;
+
+const VALIDATION_CHUNK_FAILED_MESSAGE =
+  "Validation did not finish. Retry to continue from the last saved batch.";
+
+export type ImportChunkProgress = {
+  processedRows: number;
+  totalRows: number;
+};
+
+type ChunkedRunFields = {
+  done?: boolean;
+  next_cursor?: number;
+  total_rows?: number;
+  processed_rows?: number;
+};
+
+function reportChunkProgress(
+  result: ChunkedRunFields,
+  onProgress?: (progress: ImportChunkProgress) => void,
+) {
+  if (typeof result.processed_rows === "number" && typeof result.total_rows === "number") {
+    onProgress?.({ processedRows: result.processed_rows, totalRows: result.total_rows });
+  }
+}
+
+export async function runValidation(
+  batchId: string,
+  options?: { onProgress?: (progress: ImportChunkProgress) => void },
+) {
+  let cursor: number | undefined;
+
+  for (let attempt = 0; attempt < MAX_IMPORT_CHUNK_REQUESTS; attempt += 1) {
+    const result = await postSponsorImportJson<
+      ApiOk<{ validated_count: number } & ChunkedRunFields>
+    >(`/api/admin/sponsor-imports/batches/${batchId}/validate`, {
+      timeoutMs: MATCH_TIMEOUT_MS,
+      retryMessage: VALIDATION_CHUNK_FAILED_MESSAGE,
+      body: typeof cursor === "number" ? { cursor } : {},
+    });
+    if (!result.ok) return result;
+    reportChunkProgress(result, options?.onProgress);
+    if (result.done !== false) return result;
+    if (typeof result.next_cursor !== "number") {
+      return { ok: false as const, error: VALIDATION_CHUNK_FAILED_MESSAGE };
+    }
+    cursor = result.next_cursor;
+  }
+
+  return { ok: false as const, error: VALIDATION_CHUNK_FAILED_MESSAGE };
 }
 
 export async function runMatching(
   batchId: string,
-  options?: { force?: boolean },
+  options?: { force?: boolean; onProgress?: (progress: ImportChunkProgress) => void },
 ): Promise<ApiOk<{ matched_count: number; skipped?: boolean }> | ApiErr> {
-  return postSponsorImportJson<ApiOk<{ matched_count: number; skipped?: boolean }>>(
-    `/api/admin/sponsor-imports/batches/${batchId}/match`,
-    {
+  let cursor: number | undefined;
+  let matchedCount = 0;
+  let skipped = false;
+
+  for (let attempt = 0; attempt < MAX_IMPORT_CHUNK_REQUESTS; attempt += 1) {
+    const body: Record<string, unknown> =
+      options?.force === true && cursor === undefined ? { force: true } : {};
+    if (typeof cursor === "number") body.cursor = cursor;
+
+    const result = await postSponsorImportJson<
+      ApiOk<{ matched_count: number; skipped?: boolean } & ChunkedRunFields>
+    >(`/api/admin/sponsor-imports/batches/${batchId}/match`, {
       timeoutMs: MATCH_TIMEOUT_MS,
       retryMessage: MATCH_FAILED_MESSAGE,
-      body: options?.force ? { force: true } : {},
-    },
-  );
+      body,
+    });
+    if (!result.ok) return result;
+
+    matchedCount += result.matched_count;
+    if (result.skipped) skipped = true;
+    reportChunkProgress(result, options?.onProgress);
+    if (result.done !== false) {
+      return { ok: true, matched_count: matchedCount, skipped };
+    }
+    if (typeof result.next_cursor !== "number") {
+      return { ok: false, error: MATCH_FAILED_MESSAGE };
+    }
+    cursor = result.next_cursor;
+  }
+
+  return { ok: false, error: MATCH_FAILED_MESSAGE };
 }
 
 export async function bulkAcceptDomains(batchId: string) {
-  const res = await fetch(
-    `/api/admin/sponsor-imports/batches/${batchId}/rows/bulk-accept-domains`,
-    { method: "POST" },
-  );
-  return parseJson<ApiOk<{ accepted_count: number }>>(res);
+  let acceptedCount = 0;
+
+  for (let attempt = 0; attempt < MAX_IMPORT_CHUNK_REQUESTS; attempt += 1) {
+    const res = await fetch(
+      `/api/admin/sponsor-imports/batches/${batchId}/rows/bulk-accept-domains`,
+      { method: "POST" },
+    );
+    const result = await parseJson<ApiOk<{ accepted_count: number; fetched_count?: number }>>(res);
+    if (!result.ok) return result;
+
+    acceptedCount += result.accepted_count;
+    const fetchedCount = result.fetched_count;
+    const chunkFull =
+      typeof fetchedCount === "number" && fetchedCount >= SPONSOR_IMPORT_PROCESS_CHUNK_SIZE;
+    if (!chunkFull || result.accepted_count === 0) {
+      return { ok: true as const, accepted_count: acceptedCount };
+    }
+  }
+
+  return {
+    ok: false as const,
+    error: "Accepting auto-ready matches did not finish. Try again to continue.",
+  };
 }
 
 export async function bulkApplyRowDecisions(
   batchId: string,
   body: { decision_type: "create_new" | "exclude"; row_ids: string[] },
 ) {
-  const res = await fetch(
-    `/api/admin/sponsor-imports/batches/${batchId}/rows/bulk-decisions`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    },
-  );
-  return parseJson<ApiOk<{ applied_count: number; skipped_count: number }>>(res);
+  let appliedCount = 0;
+  let skippedCount = 0;
+
+  for (let index = 0; index < body.row_ids.length; index += SPONSOR_IMPORT_PROCESS_CHUNK_SIZE) {
+    const rowIds = body.row_ids.slice(index, index + SPONSOR_IMPORT_PROCESS_CHUNK_SIZE);
+    const res = await fetch(
+      `/api/admin/sponsor-imports/batches/${batchId}/rows/bulk-decisions`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision_type: body.decision_type, row_ids: rowIds }),
+      },
+    );
+    const result = await parseJson<ApiOk<{ applied_count: number; skipped_count: number }>>(res);
+    if (!result.ok) return result;
+    appliedCount += result.applied_count;
+    skippedCount += result.skipped_count;
+  }
+
+  return { ok: true as const, applied_count: appliedCount, skipped_count: skippedCount };
 }
 
 export async function fetchRows(
@@ -143,6 +244,45 @@ export async function fetchRows(
       summary: RowSummary;
     }>
   >(res);
+}
+
+export async function fetchAllRows(
+  batchId: string,
+  params?: { status?: string },
+) {
+  const rows: SponsorImportRow[] = [];
+  let total = 0;
+  let summary: RowSummary | null = null;
+
+  for (let page = 1; page <= MAX_IMPORT_CHUNK_REQUESTS; page += 1) {
+    const listed = await fetchRows(batchId, {
+      status: params?.status,
+      page,
+      pageSize: SPONSOR_IMPORT_REVIEW_PAGE_SIZE,
+    });
+    if (!listed.ok) return listed;
+    rows.push(...listed.rows);
+    total = listed.total;
+    summary = listed.summary;
+    if (listed.rows.length === 0 || rows.length >= total) break;
+  }
+
+  return {
+    ok: true as const,
+    rows,
+    total,
+    page: 1,
+    pageSize: rows.length,
+    summary: summary ?? {
+      total: 0,
+      needs_review: 0,
+      auto_ready: 0,
+      resolved: 0,
+      excluded: 0,
+      blocking_validation_count: 0,
+      pending_duplicate_count: 0,
+    },
+  };
 }
 
 export async function patchRowDecision(

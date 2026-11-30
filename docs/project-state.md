@@ -1,7 +1,7 @@
 # EventPixels — Project State
 
 > Single source of truth for current project status.
-> Last updated: 2026-08-01 (ADR-004 Participated Events Series-hub UX prototype; SB4 ops)
+> Last updated: 2026-11-30 (sponsor import: one file up to 2,000 rows, processed in chunks)
 
 **Naming:** The product is **EventPixels**. The repository and npm package are named **handshakes**.
 
@@ -30,7 +30,7 @@ Next.js (App Router) + Supabase (Postgres, RLS). Server components fetch data; a
 | **Topic × Location Research Pages** | `topic_region_research_pages` | Admin-managed approval table (table name predates Country support). `status` = `draft` \| `published`. Optional `year` (`NULL` = all years). Location is **exactly one** of `region_id` or `country_id` (`CHECK num_nonnulls(region_id, country_id) = 1`), with a partial unique index per location kind on `(topic_keyword_id, location, COALESCE(year, 0))`. Published pages: `/events/topics/{topicSlug}/regions/{regionSlug}` or `/events/topics/{topicSlug}/countries/{countrySlug}`, each with optional `/years/{year}`. Content dynamically computed with DB year filter when scoped. Published rows are exposed via `topic_region_research_pages_published` (`location_type`, `location_name`, `location_slug`). Migrations: `20260729120000_topic_region_research_pages.sql`, `20260730120000_research_pages_optional_year.sql`, `20260826010000_research_pages_country_support.sql`. |
 | **Partner Alumni** *(v2 — program/admin shipped)* | `event_partner_alumni`, `event_partner_alumni_versions`, `event_partner_alumni_version_companies` | Series-scoped **versioned** roster; **`current_version_id`** public pointer (server-side resolution); version-scoped bulk import; company merge repoints version members. Separate from sponsors. Migrations: `20260710120000_partner_alumni_v1.sql`, `20260711120000_partner_alumni_v2_versions.sql`, `20260712120000_company_merge_partner_alumni.sql`. See [partner-alumni-design.md](./partner-alumni-design.md), [phase-partner-alumni-scope.md](./phase-partner-alumni-scope.md). |
 | **Logos** | columns on `companies`; `event_series.logo_url`; `venues.logo_url` | Companies: Logo.dev ingest + metadata. Event series and venues: manual HTTP URL and/or file upload to `COMPANY_LOGO_BUCKET` (`venues/{id}/logo.{ext}`). Event edition logos are manual-only. |
-| **Imports** | `sponsor_import_*`; Partner Alumni import tables; `exhibitor_import_*` | Excel pipelines → validate/match → draft → publish. Sponsor: one active batch per edition. Exhibitor: edition-scoped independent pipeline (writes `event_exhibitors` only). Partner Alumni: version-scoped batch import. |
+| **Imports** | `sponsor_import_*`; Partner Alumni import tables; `exhibitor_import_*` | Excel pipelines → validate/match → draft → publish. Sponsor: one file up to 2,000 rows, processed in chunks of 150, one active batch per edition, publish still atomic. Exhibitor: edition-scoped independent pipeline (writes `event_exhibitors` only). Partner Alumni: version-scoped batch import. |
 
 ### Access rules (RLS)
 
@@ -62,7 +62,7 @@ Roster reads use `getCompaniesByEventEdition`: `tier_rank ASC NULLS LAST, displa
 
 **Admin — companies** — Read-only Sponsorships, Exhibitors, and Organizer roles (edition + series links). Exhibitors and Organizer roles stay visible with an empty state when the company has none. Current Partner Alumni rosters show the series and its editions, with no invented edition when the series has none. Restrict / unrestrict for public-policy companies.
 
-**Admin — sponsor imports** — Full Excel pipeline through atomic publish and history. Spreadsheet columns: Sponsor Tier (`tier_rank`), Sponsor Label (`tier_label`), Name, Website. Publish writes both rank and label from draft links; blank spreadsheet labels publish as NULL. Qualifying publish auto-updates edition `last_reviewed_at`.
+**Admin — sponsor imports** — Full Excel pipeline through atomic publish and history. One file may contain up to 2,000 sponsor rows; validation, matching, and bulk review run in chunks of about 150 so a failed chunk can be retried without repeating finished chunks. Spreadsheet columns: Sponsor Tier (`tier_rank`), Sponsor Label (`tier_label`), Name, Website. Publish writes both rank and label from draft links in one transaction; nothing is added to the live roster until publish. Blank spreadsheet labels publish as NULL. Qualifying publish auto-updates edition `last_reviewed_at`.
 
 **Admin — exhibitors (E1–E6)** — Edition **Exhibitors** tab: add / edit tier / remove / within-tier reorder (drag-and-drop plus Move up / down; Save order persists `display_order`); `assertCompanyLinkable` on create; company-merge exhibitor conflict resolution. **Manual-only** `last_reviewed_at` (no auto-touch on exhibitor CRUD/reorder/import publish). **Bulk Upload (E6):** edition-scoped independent pipeline (`src/features/exhibitor-import/**`, `/admin/exhibitor-imports`, migration `20260726120000_exhibitor_import_v1.sql`) — spreadsheet Exhibitor Tier | Exhibitor Label | Name | Website; publish writes **`event_exhibitors` only** (never `event_sponsors`). Entry from edition Exhibitors tab (no global exhibitor-imports hub). See [exhibitor-design.md](./exhibitor-design.md).
 

@@ -93,7 +93,7 @@ export function NewImportForm({ editions, preselectedEditionId }: NewImportFormP
         <p className="font-medium text-slate-900">Excel sponsor import</p>
         <ul className="mt-2 list-disc space-y-1 pl-5">
           <li>One active import per event edition</li>
-          <li>Max 500 rows per file</li>
+          <li>Max 2,000 rows per file. Large files are processed in batches of about 150 rows.</li>
           <li>Columns: company name, website, sponsor tier (integer)</li>
         </ul>
         <button
